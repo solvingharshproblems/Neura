@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec npx --yes --package=typescript-language-server --package=typescript typescript-language-server --stdio

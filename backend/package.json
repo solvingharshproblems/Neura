@@ -1,0 +1,9 @@
+{
+  "name": "neura-learning-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Node.js API for Neura's AI-powered computer science learning platform",
+  "scripts": { "start": "node src/server.js", "dev": "node --watch src/server.js" },
+  "engines": { "node": ">=20" }
+}

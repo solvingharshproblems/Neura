@@ -1,0 +1,10 @@
+.env
+.env.local
+node_modules/
+data/
+venv/
+__pycache__/
+qdrant_data/
+*.db
+chat_resp.json
+*.log
