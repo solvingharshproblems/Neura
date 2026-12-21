@@ -1,7 +1,7 @@
 import { authentication } from "./auth.js";
-import { randomInt } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import http from "node:http";
-import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,6 +49,9 @@ class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
+// Raised only when storage definitively rejected a stale snapshot.
+export class StoreConflictError extends Error {}
+
 function send(res, status, payload) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
   res.end(JSON.stringify(payload));
@@ -82,7 +85,7 @@ function safeSubject(subject) {
 }
 function publicQuestion(item) { return { prompt: item.prompt, options: item.options, difficulty: item.difficulty || "intermediate" }; }
 
-async function generate(prompt, { json = false, temperature = 0.4 } = {}) {
+async function requestGeneration(prompt, { json = false, temperature = 0.4 } = {}) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) throw new HttpError(503, "AI is not configured. Add GEMINI_API_KEY to backend/.env and restart the server.");
   const payload = JSON.stringify({
@@ -125,15 +128,13 @@ function cleanAssessment(assessment) {
   return { id: assessment.id, type: assessment.type, subjectId: assessment.subjectId, topicId: assessment.topicId, title: assessment.title, questions: assessment.questions.map(publicQuestion), createdAt: assessment.createdAt };
 }
 
-async function route(req, res, store, persist) {
+async function route(req, res, { store, persist }, body, generate, retry) {
   const auth = authentication({store, persist, send, HttpError});
   const userFor = id => store.users.find(user => user.id === id);
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   const method = req.method;
   const pathname = url.pathname.replace(/\/$/, "") || "/";
-  const body = ["POST", "PUT", "PATCH"].includes(method) ? await readBody(req) : {};
-
-  if (pathname.startsWith("/api/auth/")) return auth.route(req,res,pathname,body);
+  if (pathname.startsWith("/api/auth/")) return auth.route(req,res,pathname,body,retry);
   if (body?.userId) auth.guard(req,String(body.userId));
   if (method === "GET" && pathname === "/") return send(res, 200, { name: "Neura API", version: "1.0.0", docs: "/api", health: "/api/health" });
   if (method === "GET" && pathname === "/api/health") return send(res, 200, { status: "ok", service: "neura-api", aiConfigured: Boolean(process.env.GEMINI_API_KEY), subjects: catalog.length });
@@ -233,7 +234,16 @@ async function route(req, res, store, persist) {
     const result = { assessmentId: assessment.id, score, correct, total: assessment.questions.length, passed: assessment.type !== "final" || score >= 70, details, submittedAt: new Date().toISOString() };
     store.assessmentResults ||= []; store.assessmentResults.push(result);
     const user = body.userId && userFor(String(body.userId));
-    if (user) { store.progress.push({ id: randomUUID(), userId: user.id, subjectId: assessment.subjectId, topicId: assessment.topicId, status: assessment.type === "final" && score >= 70 ? "completed" : "in_progress", score, updatedAt: result.submittedAt }); }
+    if (user) {
+      // A practice score must never undo an explicit topic completion.
+      const entry = progressEntry(store, user.id, assessment.subjectId, assessment.topicId);
+      const passedFinal = assessment.type === "final" && result.passed;
+      if (passedFinal || !entry.status || entry.status === "not_started") {
+        entry.status = passedFinal ? "completed" : "in_progress";
+      }
+      entry.score = score;
+      entry.updatedAt = result.submittedAt;
+    }
     await persist();
     return send(res, 200, { result });
   }
@@ -254,8 +264,8 @@ async function route(req, res, store, persist) {
     const subject = allSubjects.find((s) => s.id === body.subjectId); if (!subject) throw new HttpError(404, "Subject not found");
     const topic = subject.topics.find((item) => item.id === body.topicId); if (!topic) throw new HttpError(404, "Topic not found");
     if (!["not_started", "in_progress", "completed", "weak"].includes(body.status)) throw new HttpError(400, "status must be not_started, in_progress, completed, or weak");
-    let entry = store.progress.find((item) => item.userId === user.id && item.topicId === topic.id);
-    if (!entry) { entry = { id: randomUUID(), userId: user.id, subjectId: subject.id, topicId: topic.id }; store.progress.push(entry); }
+    const entry = progressEntry(store, user.id, subject.id, topic.id);
+    if (entry.status === body.status) return send(res, 200, { progress: entry });
     Object.assign(entry, { status: body.status, updatedAt: new Date().toISOString() }); await persist(); return send(res, 200, { progress: entry });
   }
 
@@ -277,6 +287,16 @@ async function route(req, res, store, persist) {
     store.messages.push(userMessage, assistantMessage); await persist(); return send(res, 200, { messages: [userMessage, assistantMessage] });
   }
   throw new HttpError(404, "Route not found");
+}
+
+function progressEntry(store, userId, subjectId, topicId) {
+  const matches = store.progress.filter(item =>
+    item.userId === userId && item.subjectId === subjectId && item.topicId === topicId);
+  // Older practice submissions created extra rows for the same topic.
+  if (matches.length) return matches.find(item => item.status === "completed") || matches[0];
+  const entry = { id: randomUUID(), userId, subjectId, topicId };
+  store.progress.push(entry);
+  return entry;
 }
 
 function findCustomTopic(store, id) {
@@ -306,8 +326,28 @@ export async function handleRequest(req, res, openStore) {
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
   try {
-    const state = openStore ? await openStore(emptyStore, HttpError) : {store, persist};
-    await route(req, res, state.store, state.persist);
+    const body = ["POST", "PUT", "PATCH"].includes(req.method) ? await readBody(req) : {};
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new HttpError(400, "Request body must be a JSON object");
+    }
+    // Reuse generated questions within this request if only the save conflicted.
+    const generations = new Map();
+    const generate = (prompt, options) => {
+      const key = JSON.stringify([prompt, options]);
+      if (!generations.has(key)) generations.set(key, requestGeneration(prompt, options));
+      return generations.get(key);
+    };
+    for (let attempt = 0; ; attempt++) {
+      const state = openStore ? await openStore(emptyStore, HttpError) : {store, persist};
+      try {
+        // Recheck permissions and apply the action to fresh data on every retry.
+        return await route(req, res, state, body, generate, attempt > 0);
+      } catch (error) {
+        if (!(error instanceof StoreConflictError) || res.headersSent) throw error;
+        if (attempt >= 4) throw new HttpError(409, "Several changes arrived together. Your update was not saved. Please try again.");
+        await delay(randomInt(25, 80 * 2 ** attempt));
+      }
+    }
   }
   catch (error) {
     const status = error instanceof HttpError ? error.status : 500;

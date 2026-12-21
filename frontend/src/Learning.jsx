@@ -535,11 +535,12 @@ export function TopicPage({
     [level, setLevel] = useState("beginner"),
     [generating, setGenerating] = useState(false),
     [saving, setSaving] = useState(false),
+    [completedHere, setCompletedHere] = useState(false),
     [error, setError] = useState(""),
     [saveError, setSaveError] = useState("");
   if (!request.data) return <Pending request={request} />;
   const { subject, topic } = request.data;
-  const done = completedTopics(subject, progress).has(String(topic.id));
+  const done = completedHere || completedTopics(subject, progress).has(String(topic.id));
   const index = subject.topics.findIndex((t) => sameId(t.id, topic.id)),
     next = subject.topics[index + 1];
   async function generate() {
@@ -561,7 +562,10 @@ export function TopicPage({
     setSaveError("");
     try {
       const user = await getLearner();
-      if (user) await onComplete(user, subject, topic);
+      if (user) {
+        await onComplete(user, subject, topic);
+        setCompletedHere(true);
+      }
     } catch (e) {
       setSaveError(errorText(e));
     } finally {
@@ -654,10 +658,13 @@ export function TopicPage({
               </button>
               <a
                 className="text-link"
+                aria-disabled={saving}
                 href={
-                  next
-                    ? topicLink(subject.id, next.id)
-                    : subjectLink(subject.id)
+                  saving
+                    ? undefined
+                    : next
+                      ? topicLink(subject.id, next.id)
+                      : subjectLink(subject.id)
                 }
               >
                 {next ? "Next topic" : "Back to syllabus"}{" "}

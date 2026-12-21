@@ -20,7 +20,7 @@ export function authentication({store, persist, send, HttpError}) {
   function guard(req,id) {
     if (store.users.find(u=>u.id===id)?.auth && identity(req)?.id!==id) throw new HttpError(403,"Sign in to access this learner’s data.");
   }
-  async function route(req,res,path,body) {
+  async function route(req,res,path,body,retry = false) {
     if(req.method==="GET" && path==="/api/auth/me") return send(res,200,{user:safeUser(identity(req)) || null});
     if(req.method!=="POST" || !["login","signup","logout","social"].includes(path.split("/").at(-1))) throw new HttpError(404,"Unknown account action.");
     if(!req.headers["content-type"]?.startsWith("application/json")) throw new HttpError(415,"Send a JSON request.");
@@ -29,11 +29,13 @@ export function authentication({store, persist, send, HttpError}) {
       store.sessions=store.sessions.filter(s=>s.key!==oldKey);await persist();cookie(res,"",0);return send(res,200,{ok:true});
     }
     const now=Date.now();
-    for(const [ip,entry] of attempts) if(entry.until<=now)attempts.delete(ip);
-    const ip = process.env.VERCEL ? req.headers["x-vercel-forwarded-for"] || req.socket.remoteAddress : req.socket.remoteAddress;
-    const attempt=attempts.get(ip) || {count:0,until:now+600000};
-    if(++attempt.count>60)throw new HttpError(429,"Too many attempts. Try again in ten minutes.");
-    attempts.set(ip,attempt);
+    if (!retry) {
+      for(const [ip,entry] of attempts) if(entry.until<=now)attempts.delete(ip);
+      const ip = process.env.VERCEL ? req.headers["x-vercel-forwarded-for"] || req.socket.remoteAddress : req.socket.remoteAddress;
+      const attempt=attempts.get(ip) || {count:0,until:now+600000};
+      if(++attempt.count>60)throw new HttpError(429,"Too many attempts. Try again in ten minutes.");
+      attempts.set(ip,attempt);
+    }
     let user;
     if(path.endsWith("/social")){
       const host=process.env.SUPABASE_URL, key=process.env.SUPABASE_PUBLISHABLE_KEY;
